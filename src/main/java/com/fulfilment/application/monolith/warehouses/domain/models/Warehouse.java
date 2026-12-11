@@ -16,4 +16,15 @@ public class Warehouse {
   public LocalDateTime createdAt;
 
   public LocalDateTime archivedAt;
+
+  public boolean isArchived() {
+    return archivedAt != null;
+  }
+
+  public boolean canStoreStock(final Integer stockToStore) {
+    return stockToStore != null
+        && stockToStore >= 0
+        && capacity != null
+        && stockToStore <= capacity;
+  }
 }

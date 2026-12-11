@@ -1,5 +1,11 @@
 package com.fulfilment.application.monolith.warehouses.domain.models;
 
+import lombok.AccessLevel;
+import lombok.NoArgsConstructor;
+import lombok.Value;
+
+@Value
+@NoArgsConstructor(access = AccessLevel.PRIVATE, force = true)
 public class Location {
   public String identification;
 
