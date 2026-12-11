@@ -2,8 +2,12 @@ package com.fulfilment.application.monolith.stores;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fulfilment.application.monolith.stores.StoreEvent.StoreData;
+import com.fulfilment.application.monolith.helpers.ConstantsHelper.ErrorMessage;
+import com.fulfilment.application.monolith.helpers.ConstantsHelper.HttpCodeResponseStatus;
 import io.quarkus.panache.common.Sort;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Event;
 import jakarta.inject.Inject;
 import jakarta.transaction.Transactional;
 import jakarta.ws.rs.Consumes;
@@ -16,10 +20,16 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.Response.Status;
 import jakarta.ws.rs.ext.ExceptionMapper;
 import jakarta.ws.rs.ext.Provider;
 import java.util.List;
+
 import org.jboss.logging.Logger;
+
+import static com.fulfilment.application.monolith.helpers.StringHelper.isMissing;
+import static com.fulfilment.application.monolith.helpers.StringHelper.isPresent;
+import static java.text.MessageFormat.format;
 
 @Path("store")
 @ApplicationScoped
@@ -27,7 +37,12 @@ import org.jboss.logging.Logger;
 @Consumes("application/json")
 public class StoreResource {
 
-  @Inject LegacyStoreManagerGateway legacyStoreManagerGateway;
+  private final Event<StoreEvent> storeEvents;
+
+  @Inject
+  public StoreResource(final Event<StoreEvent> storeEvents) {
+    this.storeEvents = storeEvents;
+  }
 
   private static final Logger LOGGER = Logger.getLogger(StoreResource.class.getName());
 
@@ -41,43 +56,55 @@ public class StoreResource {
   public Store getSingle(Long id) {
     Store entity = Store.findById(id);
     if (entity == null) {
-      throw new WebApplicationException("Store with id of " + id + " does not exist.", 404);
+      throw new WebApplicationException(format(ErrorMessage.STORE_NOT_FOUND, id), Status.NOT_FOUND);
     }
     return entity;
   }
 
   @POST
   @Transactional
-  public Response create(Store store) {
+  public Response create(final Store store) {
     if (store.id != null) {
-      throw new WebApplicationException("Id was invalidly set on request.", 422);
+      throw new WebApplicationException(ErrorMessage.STORE_ID_INVALIDLY, HttpCodeResponseStatus.UNPROCESSABLE_ENTITY);
     }
 
     store.persist();
 
-    legacyStoreManagerGateway.createStoreOnLegacySystem(store);
+    storeEvents.fire(
+        new StoreEvent(
+            StoreEvent.Operation.CREATE,
+            StoreData.from(store)
+        )
+    );
 
-    return Response.ok(store).status(201).build();
+    return Response.ok(store)
+        .status(Status.CREATED)
+        .build();
   }
 
   @PUT
   @Path("{id}")
   @Transactional
-  public Store update(Long id, Store updatedStore) {
-    if (updatedStore.name == null) {
-      throw new WebApplicationException("Store Name was not set on request.", 422);
+  public Store update(final Long id, final Store updatedStore) {
+    if (isMissing(updatedStore.getName())) {
+      throw new WebApplicationException(ErrorMessage.STORE_NAME_MISSED, HttpCodeResponseStatus.UNPROCESSABLE_ENTITY);
     }
 
-    Store entity = Store.findById(id);
+    final Store entity = Store.findById(id);
 
     if (entity == null) {
-      throw new WebApplicationException("Store with id of " + id + " does not exist.", 404);
+      throw new WebApplicationException(format(ErrorMessage.STORE_NOT_FOUND, id), Status.NOT_FOUND);
     }
 
-    entity.name = updatedStore.name;
-    entity.quantityProductsInStock = updatedStore.quantityProductsInStock;
+    entity.setName(updatedStore.getName());
+    entity.setQuantityProductsInStock(updatedStore.getQuantityProductsInStock());
 
-    legacyStoreManagerGateway.updateStoreOnLegacySystem(updatedStore);
+    storeEvents.fire(
+        new StoreEvent(
+            StoreEvent.Operation.UPDATE,
+            StoreData.from(entity)
+        )
+    );
 
     return entity;
   }
@@ -85,26 +112,29 @@ public class StoreResource {
   @PATCH
   @Path("{id}")
   @Transactional
-  public Store patch(Long id, Store updatedStore) {
-    if (updatedStore.name == null) {
-      throw new WebApplicationException("Store Name was not set on request.", 422);
+  public Store patch(final Long id, final Store updatedStore) {
+    if (isMissing(updatedStore.getName())) {
+      throw new WebApplicationException(ErrorMessage.STORE_NAME_MISSED, HttpCodeResponseStatus.UNPROCESSABLE_ENTITY);
     }
 
-    Store entity = Store.findById(id);
+    final Store entity = Store.findById(id);
 
     if (entity == null) {
-      throw new WebApplicationException("Store with id of " + id + " does not exist.", 404);
+      throw new WebApplicationException(format(ErrorMessage.STORE_NOT_FOUND, id), Status.NOT_FOUND);
     }
 
-    if (entity.name != null) {
-      entity.name = updatedStore.name;
+    entity.setName(updatedStore.getName());
+
+    if (updatedStore.getQuantityProductsInStock() != 0) {
+      entity.setQuantityProductsInStock(updatedStore.getQuantityProductsInStock());
     }
 
-    if (entity.quantityProductsInStock != 0) {
-      entity.quantityProductsInStock = updatedStore.quantityProductsInStock;
-    }
-
-    legacyStoreManagerGateway.updateStoreOnLegacySystem(updatedStore);
+    storeEvents.fire(
+        new StoreEvent(
+            StoreEvent.Operation.UPDATE,
+            StoreData.from(entity)
+        )
+    );
 
     return entity;
   }
@@ -115,35 +145,41 @@ public class StoreResource {
   public Response delete(Long id) {
     Store entity = Store.findById(id);
     if (entity == null) {
-      throw new WebApplicationException("Store with id of " + id + " does not exist.", 404);
+      throw new WebApplicationException(format(ErrorMessage.STORE_NOT_FOUND, id), Status.NOT_FOUND);
     }
     entity.delete();
-    return Response.status(204).build();
+    return Response.status(Status.NO_CONTENT).build();
   }
 
   @Provider
   public static class ErrorMapper implements ExceptionMapper<Exception> {
 
-    @Inject ObjectMapper objectMapper;
+    private final ObjectMapper objectMapper;
+
+    @Inject
+    public ErrorMapper(final ObjectMapper objectMapper) {
+      this.objectMapper = objectMapper;
+    }
 
     @Override
     public Response toResponse(Exception exception) {
-      LOGGER.error("Failed to handle request", exception);
+      LOGGER.error(ErrorMessage.REQUEST_NOT_HANDLE, exception);
 
-      int code = 500;
-      if (exception instanceof WebApplicationException) {
-        code = ((WebApplicationException) exception).getResponse().getStatus();
-      }
+      final int code = exception instanceof WebApplicationException
+          ? ((WebApplicationException) exception).getResponse().getStatus()
+          : Status.INTERNAL_SERVER_ERROR.getStatusCode();
 
-      ObjectNode exceptionJson = objectMapper.createObjectNode();
+      final ObjectNode exceptionJson = objectMapper.createObjectNode();
       exceptionJson.put("exceptionType", exception.getClass().getName());
       exceptionJson.put("code", code);
 
-      if (exception.getMessage() != null) {
+      if (isPresent(exception.getMessage())) {
         exceptionJson.put("error", exception.getMessage());
       }
 
-      return Response.status(code).entity(exceptionJson).build();
+      return Response.status(code)
+          .entity(exceptionJson)
+          .build();
     }
   }
 }
